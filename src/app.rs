@@ -1,7 +1,7 @@
 //! Application state, event handling and actions.
 
 use crate::clipboard::Clipboard;
-use crate::comments::{self, Anchors, Closed, Comment, Id, LinePos, Reply, Side, Store};
+use crate::comments::{self, Anchors, Closed, Comment, Id, LinePos, Reply, Scope, Side, Store};
 use crate::diff::{self, Diff, LineKind};
 use crate::git::{self, Base, Commit, Conflict, FileChange, Repo, Worktree};
 use crate::input::{LineInput, Outcome};
@@ -9,7 +9,7 @@ use crate::keymap::{self, Action, Lookup};
 use crate::theme::Theme;
 use crate::tree::{self, Row, RowKind};
 use crate::watcher::{self, FsWatcher};
-use crate::worker::{ConflictKey, GitResult, Job, Resolved};
+use crate::worker::{ConflictKey, DiffSource, GitResult, Job, Resolved};
 use anyhow::Result;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
@@ -32,6 +32,7 @@ const TOAST_TTL: Duration = Duration::from_secs(3);
 const WHEEL_LINES: usize = 3;
 const HSCROLL_COLS: usize = 8;
 const SCROLLOFF: usize = 2;
+const NO_BASE: &str = "No base branch to compare with";
 
 pub enum AppEvent {
     Input(Event),
@@ -53,6 +54,26 @@ pub enum Pane {
     Comments,
 }
 
+/// What the file tree and diff show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum View {
+    /// Uncommitted changes.
+    Working,
+    /// All changes, committed or not, compared to the base branch.
+    Branch,
+    Commit(Commit),
+}
+
+impl View {
+    pub fn scope(&self) -> Scope<'_> {
+        match self {
+            View::Working => Scope::Working,
+            View::Branch => Scope::Branch,
+            View::Commit(c) => Scope::Commit(&c.sha),
+        }
+    }
+}
+
 /// Everything shown for one worktree; kept per worktree so switching tabs restores it.
 pub struct WtState {
     pub info: Worktree,
@@ -71,14 +92,16 @@ pub struct WtState {
     pub commits: Vec<Commit>,
     pub log_exhausted: bool,
     log_loading: bool,
-    /// Row in the commit list; 0 is the "working tree" pseudo entry.
-    pub commit_cursor: usize,
     pub commit_offset: usize,
-    /// Selected commit; `None` shows uncommitted work.
-    pub commit: Option<Commit>,
-    pub commit_files: Vec<FileChange>,
-    commit_files_id: u64,
-    /// Working tree file to restore when leaving commit mode.
+    /// Base branch the log, conflicts and full diff are compared against, if any.
+    pub base: Option<String>,
+    pub view: View,
+    /// Files of the shown commit or full branch diff.
+    pub view_files: Vec<FileChange>,
+    view_files_id: u64,
+    /// Merge base the full branch diff starts from, once its files have loaded.
+    pub merge_base: Option<String>,
+    /// Working tree file to restore when returning to it.
     saved_file: Option<FileChange>,
 
     collapsed: HashSet<String>,
@@ -136,11 +159,12 @@ impl WtState {
             commits: Vec::new(),
             log_exhausted: false,
             log_loading: false,
-            commit_cursor: 0,
             commit_offset: 0,
-            commit: None,
-            commit_files: Vec::new(),
-            commit_files_id: 0,
+            base: None,
+            view: View::Working,
+            view_files: Vec::new(),
+            view_files_id: 0,
+            merge_base: None,
             saved_file: None,
             collapsed: HashSet::new(),
             rows: Vec::new(),
@@ -178,10 +202,46 @@ impl WtState {
     }
 
     pub fn files(&self) -> &[FileChange] {
-        if self.commit.is_some() {
-            &self.commit_files
-        } else {
-            &self.changes
+        match self.view {
+            View::Working => &self.changes,
+            View::Branch | View::Commit(_) => &self.view_files,
+        }
+    }
+
+    /// Row of the working tree in the commit list; the full diff, if there is a base to compare
+    /// with, is above it and the commits are below.
+    fn working_row(&self) -> usize {
+        usize::from(self.base.is_some())
+    }
+
+    /// Number of rows in the commit list.
+    pub fn view_rows(&self) -> usize {
+        self.working_row() + 1 + self.commits.len()
+    }
+
+    /// The view at `row` of the commit list.
+    pub fn view_at(&self, row: usize) -> Option<View> {
+        let working = self.working_row();
+        if row < working {
+            return Some(View::Branch);
+        }
+        match row - working {
+            0 => Some(View::Working),
+            c => self.commits.get(c - 1).cloned().map(View::Commit),
+        }
+    }
+
+    /// Commit list row of the shown view; the working tree's if it is not listed (any more).
+    pub fn view_row(&self) -> usize {
+        let working = self.working_row();
+        match &self.view {
+            View::Working => working,
+            View::Branch => 0,
+            View::Commit(c) => self
+                .commits
+                .iter()
+                .position(|x| x.sha == c.sha)
+                .map_or(working, |p| working + 1 + p),
         }
     }
 
@@ -226,7 +286,7 @@ impl WtState {
                 show_closed,
                 &self.diff,
                 &f.path,
-                self.commit.as_ref().map(|c| c.sha.as_str()),
+                self.view.scope(),
             ),
             None => Anchors::default(),
         };
@@ -243,7 +303,7 @@ impl WtState {
     /// Whether `c` is a working tree comment whose file is unchanged and whose lines were
     /// committed nowhere (e.g. the changes were discarded).
     pub fn is_stale(&self, c: &Comment) -> bool {
-        c.commit.is_none() && self.stale.contains(&c.id) && !self.changed(&c.file)
+        c.scope() == Scope::Working && self.stale.contains(&c.id) && !self.changed(&c.file)
     }
 
     fn changed(&self, file: &str) -> bool {
@@ -327,14 +387,16 @@ impl WtState {
             // Only what the input changed: the comment may have been moved to a commit
             // (or edited by another instance) meanwhile.
             self.comments.edit(id, |s| {
+                let same_view = s.scope() == c.scope();
                 // New text is new feedback: it reopens a closed comment.
                 if s.body != c.body {
                     s.closed = None;
                 }
                 s.body = c.body;
                 s.updated = c.updated;
-                if s.commit == c.commit {
+                if same_view {
                     (s.side, s.line, s.line_text, s.start) = (c.side, c.line, c.line_text, c.start);
+                    s.base = c.base;
                 }
             })?
         } else {
@@ -409,8 +471,8 @@ impl WtState {
             self.pending_jump = None;
             return None;
         };
-        let shown = self.file.as_ref().is_some_and(|f| f.path == c.file)
-            && c.commit.as_deref() == self.commit.as_ref().map(|c| c.sha.as_str());
+        let shown =
+            self.file.as_ref().is_some_and(|f| f.path == c.file) && c.scope() == self.view.scope();
         if !shown || self.diff_raw.is_none() {
             return None;
         }
@@ -617,8 +679,7 @@ impl App {
 
     /// Base branch the worktree's log and conflicts are compared against.
     fn base_of(&self, i: usize) -> Option<String> {
-        let base = self.base.as_ref()?;
-        git::base_for(self.wts.get(i)?.info.branch.as_deref(), &base.name).map(String::from)
+        self.wts.get(i)?.base.clone()
     }
 
     /// Re-reads the working tree state; only file edits and index writes need this.
@@ -805,6 +866,9 @@ impl App {
             } => {
                 self.base = base;
                 self.merge_worktrees(infos);
+                for i in 0..self.wts.len() {
+                    self.update_base(i);
+                }
                 self.refresh_log(self.active);
                 for i in 0..self.wts.len() {
                     self.refresh_conflicts(i);
@@ -825,11 +889,18 @@ impl App {
                         self.resolve_comments(i);
                         let st = &mut self.wts[i];
                         // Rows and diff catch up once the comment input closes.
-                        if st.commit.is_none() && !editing {
-                            let kept = st.rebuild_rows();
-                            self.sync_selection(i, kept);
-                            if i == active {
-                                self.request_diff(i);
+                        if !editing {
+                            match st.view {
+                                View::Working => {
+                                    let kept = st.rebuild_rows();
+                                    self.sync_selection(i, kept);
+                                    if i == active {
+                                        self.request_diff(i);
+                                    }
+                                }
+                                // Others are refreshed when switched to.
+                                View::Branch if i == active => self.request_branch_files(i),
+                                View::Branch | View::Commit(_) => {}
                             }
                         }
                     }
@@ -865,24 +936,10 @@ impl App {
                     Ok(commits) => {
                         st.log_exhausted = commits.len() < count;
                         if skip == 0 {
-                            // Keep the cursor on the same commit across refreshes.
-                            let at = st
-                                .commit_cursor
-                                .checked_sub(1)
-                                .and_then(|c| st.commits.get(c))
-                                .map(|c| c.sha.clone());
                             st.commits = commits;
-                            if let Some(sha) = at {
-                                st.commit_cursor = st
-                                    .commits
-                                    .iter()
-                                    .position(|c| c.sha == sha)
-                                    .map_or(0, |p| p + 1);
-                            }
                         } else if skip == st.commits.len() {
                             st.commits.extend(commits);
                         }
-                        st.commit_cursor = st.commit_cursor.min(st.commits.len());
                     }
                     Err(e) => self.notify(format!("{e:#}"), true),
                 }
@@ -890,15 +947,36 @@ impl App {
             GitResult::CommitFiles { wt, id, res } => {
                 let Some(i) = self.index_of(&wt) else { return };
                 let st = &mut self.wts[i];
-                if st.commit_files_id != id {
+                if st.view_files_id != id {
                     return;
                 }
                 match res {
                     Ok(files) => {
-                        st.commit_files = files;
+                        st.view_files = files;
                         st.rebuild_rows();
                         self.sync_selection(i, false);
                         self.request_diff(i);
+                        self.reveal_pending(i);
+                    }
+                    Err(e) => st.diff_error = Some(format!("{e:#}")),
+                }
+            }
+            GitResult::BranchFiles { wt, res } => {
+                let editing = self.editing(&wt);
+                let Some(i) = self.index_of(&wt) else { return };
+                let st = &mut self.wts[i];
+                if st.view != View::Branch || editing {
+                    return;
+                }
+                match res {
+                    Ok((merge_base, files)) => {
+                        st.merge_base = Some(merge_base);
+                        st.view_files = files;
+                        let kept = st.rebuild_rows();
+                        self.sync_selection(i, kept);
+                        if i == self.active {
+                            self.request_diff(i);
+                        }
                         self.reveal_pending(i);
                     }
                     Err(e) => st.diff_error = Some(format!("{e:#}")),
@@ -993,7 +1071,7 @@ impl App {
             .comments
             .comments
             .iter()
-            .filter(|c| c.commit.is_none() && !st.changed(&c.file))
+            .filter(|c| c.scope() == Scope::Working && !st.changed(&c.file))
             .filter(|c| st.resolved.get(&c.id) != Some(&head))
             .cloned()
             .collect();
@@ -1026,13 +1104,33 @@ impl App {
         if save {
             self.save_comment(i, input);
         }
+        self.update_base(i);
         let st = &mut self.wts[i];
-        if st.commit.is_none() {
+        if st.view == View::Working {
             let kept = st.rebuild_rows();
             self.sync_selection(i, kept);
         }
         if i == self.active {
-            self.request_diff(i);
+            if self.wts[i].view == View::Branch {
+                self.request_branch_files(i);
+            } else {
+                self.request_diff(i);
+            }
+        }
+    }
+
+    /// Updates worktree `i`'s base branch, leaving the full diff if there is none any more.
+    fn update_base(&mut self, i: usize) {
+        let editing = self.editing(&self.wts[i].info.path);
+        let st = &mut self.wts[i];
+        st.base = self
+            .base
+            .as_ref()
+            .and_then(|b| git::base_for(st.info.branch.as_deref(), &b.name))
+            .map(String::from);
+        // While a comment is being written its diff stays; `close_input` catches up.
+        if st.base.is_none() && st.view == View::Branch && !editing {
+            self.select_view(i, View::Working);
         }
     }
 
@@ -1129,53 +1227,90 @@ impl App {
         let id = self.id();
         let st = &mut self.wts[i];
         let Some(file) = st.file.clone() else { return };
+        let source = match (&st.view, &st.merge_base) {
+            (View::Working, _) => DiffSource::Working,
+            (View::Commit(c), _) => DiffSource::Commit(c.clone()),
+            (View::Branch, Some(rev)) => DiffSource::Since(rev.clone()),
+            (View::Branch, None) => return,
+        };
         st.diff_id = id;
         let job = Job::Diff {
             wt: st.info.path.clone(),
             id,
-            commit: st.commit.clone(),
+            source,
             file,
         };
         self.send(job);
     }
 
-    fn select_commit(&mut self, cursor: usize) {
+    /// Re-reads the files of the full branch diff; their diffs follow.
+    fn request_branch_files(&self, i: usize) {
+        let st = &self.wts[i];
+        if let Some(base) = st.base.clone() {
+            let wt = st.info.path.clone();
+            self.send(Job::BranchFiles { wt, base });
+        }
+    }
+
+    /// Shows `view` in worktree `i`.
+    fn select_view(&mut self, i: usize, view: View) {
         let id = self.id();
-        let Some(st) = self.wts.get_mut(self.active) else {
-            return;
-        };
-        st.commit_cursor = cursor.min(st.commits.len());
-        let commit = st
-            .commit_cursor
-            .checked_sub(1)
-            .and_then(|c| st.commits.get(c))
-            .cloned();
-        if commit.as_ref().map(|c| &c.sha) == st.commit.as_ref().map(|c| &c.sha) {
+        let st = &mut self.wts[i];
+        if view.scope() == st.view.scope() {
             return;
         }
-        if st.commit.is_none() {
+        if st.view == View::Working {
             st.saved_file = st.file.take();
         }
         st.file = None;
         st.clear_diff();
         st.tree_cursor = 0;
         st.tree_offset = 0;
-        st.commit_files.clear();
-        st.commit = commit.clone();
-        match commit {
-            Some(commit) => {
-                st.commit_files_id = id;
+        st.view_files.clear();
+        // Discards the files and diff still loading for the previous view.
+        st.view_files_id = id;
+        st.diff_id = id;
+        st.merge_base = None;
+        st.view = view.clone();
+        match view {
+            View::Working => {
+                st.file = st.saved_file.take();
+                st.rebuild_rows();
+                self.sync_selection(i, false);
+                if i == self.active {
+                    self.request_diff(i);
+                }
+            }
+            View::Branch => {
+                st.rebuild_rows();
+                self.request_branch_files(i);
+            }
+            View::Commit(commit) => {
                 st.rebuild_rows();
                 let wt = st.info.path.clone();
                 self.send(Job::CommitFiles { wt, id, commit });
             }
-            None => {
-                st.file = st.saved_file.take();
-                st.rebuild_rows();
-                let i = self.active;
-                self.sync_selection(i, false);
-                self.request_diff(i);
-            }
+        }
+    }
+
+    /// Shows `view` in the active worktree and scrolls the commit list to it.
+    fn show_view(&mut self, view: View) {
+        let height = self.pane_height(Pane::Commits);
+        self.select_view(self.active, view);
+        let st = &mut self.wts[self.active];
+        let row = st.view_row();
+        ensure_visible(&mut st.commit_offset, row, height);
+    }
+
+    /// Switches between the full branch diff and the working tree.
+    fn toggle_branch(&mut self) {
+        let Some(st) = self.active() else { return };
+        if st.view == View::Branch {
+            self.show_view(View::Working);
+        } else if st.base.is_some() {
+            self.show_view(View::Branch);
+        } else {
+            self.notify(NO_BASE.into(), true);
         }
     }
 
@@ -1245,6 +1380,7 @@ impl App {
             }
             Action::NextCommit => self.step_commit(true),
             Action::PrevCommit => self.step_commit(false),
+            Action::ToggleBranch => self.toggle_branch(),
             Action::CopyRelative => self.copy_path(false),
             Action::CopyAbsolute => self.copy_path(true),
             Action::Refresh => {
@@ -1372,8 +1508,8 @@ impl App {
         let Some(st) = self.wts.get_mut(self.active) else {
             return;
         };
-        let near_end = st.commit_cursor + 1 >= st.commits.len()
-            || st.commit_offset + self.hit.commits.height as usize >= st.commits.len();
+        let near_end = st.view_row() + 2 >= st.view_rows()
+            || st.commit_offset + self.hit.commits.height as usize + 1 >= st.view_rows();
         if near_end && !st.log_exhausted && !st.log_loading && !st.commits.is_empty() {
             st.log_loading = true;
             let job = Job::Log {
@@ -1386,21 +1522,14 @@ impl App {
         }
     }
 
-    /// Shows the commit after/before the currently shown one (row 0 is the working tree).
+    /// Shows the next/previous entry of the commit list.
     fn step_commit(&mut self, forward: bool) {
-        let height = self.pane_height(Pane::Commits);
-        let Some(st) = self.wts.get_mut(self.active) else {
-            return;
-        };
-        let current = st
-            .commit
-            .as_ref()
-            .and_then(|c| st.commits.iter().position(|x| x.sha == c.sha))
-            .map_or(0, |p| p + 1);
-        let target = offset(current, if forward { 1 } else { -1 }, st.commits.len() + 1);
-        self.select_commit(target);
-        let st = &mut self.wts[self.active];
-        ensure_visible(&mut st.commit_offset, st.commit_cursor, height);
+        let Some(st) = self.active() else { return };
+        let delta = if forward { 1 } else { -1 };
+        let target = offset(st.view_row(), delta, st.view_rows());
+        if let Some(view) = st.view_at(target) {
+            self.show_view(view);
+        }
         self.maybe_load_more();
     }
 
@@ -1650,7 +1779,6 @@ impl App {
     /// Highlights comment `id` and shows it: selects its commit, file and line.
     fn jump_to_comment(&mut self, id: Id) {
         let active = self.active;
-        let commits_h = self.pane_height(Pane::Commits);
         let Some(st) = self.wts.get_mut(active) else {
             return;
         };
@@ -1659,25 +1787,36 @@ impl App {
         };
         st.select_comment(Some(id));
         st.pending_jump = Some(id);
-        if c.commit.as_deref() != st.commit.as_ref().map(|c| c.sha.as_str()) {
-            let target = match &c.commit {
-                None => Some(0),
-                Some(sha) => st.commits.iter().position(|x| &x.sha == sha).map(|p| p + 1),
+        if c.scope() != st.view.scope() {
+            let view = match c.scope() {
+                Scope::Working => Ok(View::Working),
+                Scope::Branch if st.base.is_some() => Ok(View::Branch),
+                Scope::Branch => Err(NO_BASE.to_string()),
+                Scope::Commit(sha) => match st.commits.iter().find(|x| x.sha == sha) {
+                    Some(commit) => Ok(View::Commit(commit.clone())),
+                    None => {
+                        let short = sha.get(..7).unwrap_or(sha);
+                        Err(format!("Commit {short} is not in the loaded history"))
+                    }
+                },
             };
-            let Some(target) = target else {
-                st.pending_jump = None;
-                let sha = c.commit.unwrap_or_default();
-                let short = sha.get(..7).unwrap_or(&sha);
-                self.notify(format!("Commit {short} is not in the loaded history"), true);
-                return;
-            };
-            self.select_commit(target);
-            let st = &mut self.wts[active];
-            ensure_visible(&mut st.commit_offset, st.commit_cursor, commits_h);
-            // The file is selected once the commit's files have loaded.
-            if c.commit.is_some() {
+            match view {
+                Ok(view) => self.show_view(view),
+                Err(msg) => {
+                    st.pending_jump = None;
+                    self.notify(msg, true);
+                    return;
+                }
+            }
+            // The file is selected once the view's files have loaded.
+            if c.scope() != Scope::Working {
                 return;
             }
+        }
+        // Still loading, as above.
+        let st = &self.wts[active];
+        if st.view == View::Branch && st.merge_base.is_none() {
+            return;
         }
         self.reveal_pending(active);
     }
@@ -1693,7 +1832,7 @@ impl App {
             st.pending_jump = None;
             return;
         };
-        if c.commit.as_deref() != st.commit.as_ref().map(|c| c.sha.as_str()) {
+        if c.scope() != st.view.scope() {
             st.pending_jump = None;
             return;
         }
@@ -1734,7 +1873,10 @@ impl App {
         } else {
             file.path.clone()
         };
-        let line = |i: usize| st.diff.line_for_copy(i, st.commit.is_some());
+        let line = |i: usize| {
+            let in_commit = matches!(st.view, View::Commit(_));
+            st.diff.line_for_copy(i, in_commit)
+        };
         let lines: Vec<u32> = st
             .sel_range()
             .map(|r| {
@@ -1810,6 +1952,7 @@ impl App {
                     line: end.line,
                     line_text: end.text,
                     start: start.or_else(|| c.start.clone()),
+                    base: st.merge_base.clone(),
                     ..c.clone()
                 },
                 true,
@@ -1823,7 +1966,12 @@ impl App {
                     line: end.line,
                     line_text: end.text,
                     start,
-                    commit: st.commit.as_ref().map(|c| c.sha.clone()),
+                    commit: match &st.view {
+                        View::Commit(c) => Some(c.sha.clone()),
+                        View::Working | View::Branch => None,
+                    },
+                    // Only set in the full branch diff.
+                    base: st.merge_base.clone(),
                     head: st.info.head.clone(),
                     body: String::new(),
                     created: secs,
@@ -1962,8 +2110,8 @@ impl App {
                     }
                     Pane::Commits => {
                         let row = st.commit_offset + rel;
-                        if row <= st.commits.len() {
-                            self.select_commit(row);
+                        if let Some(view) = st.view_at(row) {
+                            self.select_view(active, view);
                             self.maybe_load_more();
                         }
                     }
@@ -2009,7 +2157,7 @@ impl App {
                         st.commit_offset = offset(
                             st.commit_offset,
                             delta,
-                            (st.commits.len() + 1).saturating_sub(h) + 1,
+                            st.view_rows().saturating_sub(h) + 1,
                         );
                         self.maybe_load_more();
                     }
@@ -2149,6 +2297,37 @@ pub fn run(terminal: &mut DefaultTerminal, mut app: App, rx: Receiver<AppEvent>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_commit_list_rows_to_views() {
+        let dir = tempfile::tempdir().unwrap();
+        let info = Worktree {
+            path: dir.path().into(),
+            head: None,
+            branch: Some("feat".into()),
+            bare: false,
+            prunable: false,
+        };
+        let mut st = WtState::new(info, dir.path());
+        st.commits = git::parse_log("aaa\x1fa\x1fA\x1fnow\x1f\x1f\x1fone\x1e");
+        let commit = View::Commit(st.commits[0].clone());
+        let without_base = vec![View::Working, commit];
+        let mut with_base = without_base.clone();
+        with_base.insert(0, View::Branch);
+        for (base, views) in [(None, without_base), (Some("main"), with_base)] {
+            st.base = base.map(String::from);
+            assert_eq!(st.view_rows(), views.len());
+            assert_eq!(st.view_at(views.len()), None);
+            for (row, view) in views.into_iter().enumerate() {
+                assert_eq!(st.view_at(row).as_ref(), Some(&view));
+                st.view = view;
+                assert_eq!(st.view_row(), row);
+            }
+        }
+        // A commit no longer in the log: the working tree's row.
+        st.commits.clear();
+        assert_eq!(st.view_row(), 1);
+    }
 
     #[test]
     fn keeps_cursor_visible() {

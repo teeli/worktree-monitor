@@ -1,7 +1,7 @@
 //! Rendering. Also records the screen regions the app uses for mouse hit-testing.
 
-use crate::app::{App, CommentInput, Target, WtState};
-use crate::comments::{Comment, Id};
+use crate::app::{App, CommentInput, Target, View, WtState};
+use crate::comments::{Comment, Id, Scope};
 use crate::diff::{Diff, LineKind};
 use crate::keymap::{BINDINGS, MOUSE_HELP, Section};
 use crate::theme::Theme;
@@ -260,9 +260,10 @@ fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(st) = app.wts.get_mut(app.active) else {
         return;
     };
-    let title = match &st.commit {
-        Some(c) => format!(" Files @ {} · {} ", c.short, st.commit_files.len()),
-        None => format!(" Changes · {} ", st.changes.len()),
+    let title = match &st.view {
+        View::Working => format!(" Changes · {} ", st.changes.len()),
+        View::Branch => format!(" All changes · {} ", st.view_files.len()),
+        View::Commit(c) => format!(" Files @ {} · {} ", c.short, st.view_files.len()),
     };
     let block = pane_block(title, &theme);
     let inner = block.inner(area);
@@ -274,10 +275,14 @@ fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {
         return message(f, inner, err, theme.error);
     }
     if st.rows.is_empty() {
-        let text = match (&st.commit, st.loaded) {
-            (_, false) => "Loading…",
-            (Some(_), _) => "No file changes in this commit",
-            (None, true) => "Working tree clean",
+        let text = match &st.view {
+            _ if !st.loaded => "Loading…",
+            View::Working => "Working tree clean",
+            // The diff pane shows the error.
+            View::Branch if st.diff_error.is_some() => "",
+            View::Branch if st.merge_base.is_none() => "Loading…",
+            View::Branch => "No changes compared to the base branch",
+            View::Commit(_) => "No file changes in this commit",
         };
         return message(f, inner, text, theme.dim);
     }
@@ -1022,10 +1027,11 @@ fn draw_comments(f: &mut Frame, app: &mut App, area: Rect) {
             Some(s) if s.line != c.line => format!(":{}-{}", s.line, c.line),
             _ => format!(":{}", c.line),
         };
-        let (tag, tag_style) = match &c.commit {
-            None if st.is_stale(c) => (" · stale".to_string(), theme.error),
-            None => (String::new(), theme.dim),
-            Some(sha) => match st.commits.iter().find(|x| &x.sha == sha) {
+        let (tag, tag_style) = match c.scope() {
+            Scope::Working if st.is_stale(c) => (" · stale".to_string(), theme.error),
+            Scope::Working => (String::new(), theme.dim),
+            Scope::Branch => (" · all changes".to_string(), theme.dim),
+            Scope::Commit(sha) => match st.commits.iter().find(|x| x.sha == sha) {
                 Some(commit) => (format!(" @ {}", commit.short), theme.sha),
                 None => {
                     let short = sha.get(..7).unwrap_or(sha);
@@ -1103,53 +1109,47 @@ fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
 
     let h = inner.height as usize;
     let w = inner.width as usize;
-    let rows = st.commits.len() + 1;
+    let rows = st.view_rows();
     clamp_offset(&mut st.commit_offset, rows, h);
-    let selected_sha = st.commit.as_ref().map(|c| c.sha.as_str());
+    let cursor = st.view_row();
     let lines: Vec<Line> = (st.commit_offset..rows.min(st.commit_offset + h))
-        .map(|i| {
-            let spans = if i == 0 {
-                let mark = if selected_sha.is_none() {
-                    "● "
-                } else {
-                    "○ "
-                };
+        .filter_map(|i| Some((i, st.view_at(i)?)))
+        .map(|(i, view)| {
+            let selected = view.scope() == st.view.scope();
+            let pseudo = |name: &'static str, info: String| {
                 vec![
-                    Span::styled(mark, theme.badge),
-                    Span::styled("Working tree", theme.title),
-                    Span::styled(
-                        format!("  {} uncommitted changes", st.changes.len()),
-                        theme.dim,
-                    ),
+                    Span::styled(if selected { "● " } else { "○ " }, theme.badge),
+                    Span::styled(name, theme.title),
+                    Span::styled(format!("  {info}"), theme.dim),
                 ]
-            } else {
-                let c = &st.commits[i - 1];
-                let mark = if selected_sha == Some(c.sha.as_str()) {
-                    "● "
-                } else {
-                    "  "
-                };
-                let mut s = vec![
-                    Span::styled(mark, theme.badge),
-                    Span::styled(format!("{} ", c.short), theme.sha),
-                    Span::styled(format!("{:<14.14} ", c.date), theme.dim),
-                    Span::styled(format!("{:<16.16} ", c.author), theme.dim),
-                ];
-                if !c.refs.is_empty() {
-                    s.push(Span::styled(format!("({}) ", c.refs), theme.refs));
+            };
+            let spans = match &view {
+                View::Branch => pseudo(
+                    "All changes",
+                    format!("vs {}", st.base.as_deref().unwrap_or_default()),
+                ),
+                View::Working => pseudo(
+                    "Working tree",
+                    format!("{} uncommitted changes", st.changes.len()),
+                ),
+                View::Commit(c) => {
+                    let mark = if selected { "● " } else { "  " };
+                    let mut s = vec![
+                        Span::styled(mark, theme.badge),
+                        Span::styled(format!("{} ", c.short), theme.sha),
+                        Span::styled(format!("{:<14.14} ", c.date), theme.dim),
+                        Span::styled(format!("{:<16.16} ", c.author), theme.dim),
+                    ];
+                    if !c.refs.is_empty() {
+                        s.push(Span::styled(format!("({}) ", c.refs), theme.refs));
+                    }
+                    s.push(Span::styled(c.subject.clone(), theme.base));
+                    s
                 }
-                s.push(Span::styled(c.subject.clone(), theme.base));
-                s
             };
             let spans = fit_spans(spans, w);
-            let is_selected = match selected_sha {
-                None => i == 0,
-                Some(sha) => i > 0 && st.commits[i - 1].sha == sha,
-            };
-            if i == st.commit_cursor {
+            if i == cursor {
                 patch_row(spans, theme.cursor)
-            } else if is_selected {
-                patch_row(spans, theme.diff_sel)
             } else {
                 Line::from(spans)
             }
@@ -1169,11 +1169,16 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 theme.error,
             ));
         }
-        if let Some(c) = &st.commit {
-            tail.push(Span::styled(
+        match &st.view {
+            View::Working => {}
+            View::Branch => {
+                let base = st.base.as_deref().unwrap_or("base branch");
+                tail.push(Span::styled(format!("  all changes vs {base}"), theme.sha));
+            }
+            View::Commit(c) => tail.push(Span::styled(
                 format!("  @ {} {}", c.short, c.subject),
                 theme.sha,
-            ));
+            )),
         }
     }
     if let Some(p) = &app.pending_keys {
@@ -1406,6 +1411,7 @@ mod tests {
             line_text: "x".into(),
             start: None,
             commit: None,
+            base: None,
             head: None,
             body: "abcd efgh".into(),
             created: 0,

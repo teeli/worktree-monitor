@@ -79,7 +79,11 @@
           "$ref": "#/$defs/linePos"
         },
         "commit": {
-          "description": "Commit the line was viewed in; null for the working tree.",
+          "description": "Commit the line was viewed in; null for the working tree and for the full diff against the base branch (see `base`).",
+          "$ref": "#/$defs/sha"
+        },
+        "base": {
+          "description": "Set when the line was viewed in the full diff against the base branch: the merge base it was compared with (the old side; the new side is the working tree). Absent otherwise.",
           "$ref": "#/$defs/sha"
         },
         "head": {
