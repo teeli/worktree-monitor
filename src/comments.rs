@@ -39,8 +39,11 @@ pub struct Comment {
     /// First line of a comment on a range; `side`/`line` is the last one, where it is shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<LinePos>,
-    /// Commit the line was viewed in; `None` for the working tree.
+    /// Commit the line was viewed in; `None` for the working tree and the full branch diff.
     pub commit: Option<String>,
+    /// Merge base the line was compared with, if it was viewed in the full branch diff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
     /// Worktree HEAD when the comment was written.
     pub head: Option<String>,
     pub body: String,
@@ -53,6 +56,26 @@ pub struct Comment {
     /// Replies, oldest first. They never open or close the comment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replies: Vec<Reply>,
+}
+
+/// The view a comment belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope<'a> {
+    /// Uncommitted changes.
+    Working,
+    /// All changes compared to the base branch.
+    Branch,
+    Commit(&'a str),
+}
+
+impl Comment {
+    pub fn scope(&self) -> Scope<'_> {
+        match (&self.commit, &self.base) {
+            (Some(sha), _) => Scope::Commit(sha),
+            (None, Some(_)) => Scope::Branch,
+            (None, None) => Scope::Working,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -652,7 +675,7 @@ impl Store {
     /// Moves working tree comments to the commits their lines were committed in.
     pub fn move_to_commits(&mut self, moves: &[(Id, String)]) -> Result<()> {
         self.modify(|all| {
-            for c in all.iter_mut().filter(|c| c.commit.is_none()) {
+            for c in all.iter_mut().filter(|c| c.scope() == Scope::Working) {
                 if let Some((_, sha)) = moves.iter().find(|(id, _)| *id == c.id) {
                     c.commit = Some(sha.clone());
                 }
@@ -726,7 +749,7 @@ impl Anchors {
     }
 }
 
-/// Indices of `comments` in display order: working tree first, then by commit in log order
+/// Indices of `comments` in display order: full branch diff, working tree, then by commit in log order
 /// (`rank` gives a commit's position in the log), then commits not in the log by age; within
 /// each, by file and line. Closed comments are left out unless `include_closed`.
 pub fn order(
@@ -739,11 +762,12 @@ pub fn order(
         .collect();
     idx.sort_by_cached_key(|&i| {
         let c = &comments[i];
-        let group = match c.commit.as_deref() {
-            None => (0, 0, 0),
-            Some(sha) => match rank(sha) {
-                Some(r) => (1, r, 0),
-                None => (2, 0, c.created),
+        let group = match c.scope() {
+            Scope::Branch => (0, 0, 0),
+            Scope::Working => (1, 0, 0),
+            Scope::Commit(sha) => match rank(sha) {
+                Some(r) => (2, r, 0),
+                None => (3, 0, c.created),
             },
         };
         (group, c.file.clone(), c.line)
@@ -785,8 +809,8 @@ pub fn line_no(diff: &Diff, idx: usize, side: Side) -> Option<u32> {
     }
 }
 
-/// Places the comments for `file` (in `commit`, or the working tree) on diff lines: at their
-/// line if its text is unchanged, else on the nearest line with the same text. Range comments
+/// Places the comments for `file` in the view `scope` on diff lines: at their line
+/// if its text is unchanged, else on the nearest line with the same text. Range comments
 /// whose first line can't be found are shown as single-line comments. Closed comments are
 /// left out unless `include_closed`.
 pub fn anchor(
@@ -794,12 +818,12 @@ pub fn anchor(
     include_closed: bool,
     diff: &Diff,
     file: &str,
-    commit: Option<&str>,
+    scope: Scope,
 ) -> Anchors {
     let mine: Vec<(usize, LinePos)> = comments
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.file == file && c.commit.as_deref() == commit)
+        .filter(|(_, c)| c.file == file && c.scope() == scope)
         .filter(|(_, c)| include_closed || c.closed.is_none())
         .map(|(ci, c)| {
             let end = LinePos {
@@ -873,6 +897,7 @@ mod tests {
             line_text: text.into(),
             start: None,
             commit: commit.map(String::from),
+            base: None,
             head: None,
             body: format!("c{id}"),
             created: 0,
@@ -880,6 +905,44 @@ mod tests {
             closed: None,
             replies: Vec::new(),
         }
+    }
+
+    #[test]
+    fn keeps_branch_comments_apart() {
+        let mut branch = comment(1, Side::New, 1, "x", None);
+        branch.base = Some("abc".into());
+        let cs = vec![
+            comment(2, Side::New, 1, "x", Some("s")),
+            comment(3, Side::New, 1, "x", None),
+            branch,
+        ];
+        let d = diff::parse("@@ -0,0 +1 @@\n+x\n");
+        for (scope, ci) in [
+            (Scope::Commit("s"), 0),
+            (Scope::Working, 1),
+            (Scope::Branch, 2),
+        ] {
+            let a = anchor(&cs, false, &d, "f", scope);
+            assert_eq!(a.total(), 1);
+            assert_eq!(a.by_line[&1].comment, ci);
+        }
+        assert_eq!(order(&cs, false, |_| Some(0)), vec![2, 1, 0]);
+
+        // Only working tree comments move to commits.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wt.json");
+        let mut store = Store::load_from(Path::new("/wt"), Path::new("/repo"), Some(path));
+        for c in cs {
+            store.upsert(c).unwrap();
+        }
+        let moves = [1, 3].map(|id| (test_id(id), "new".to_string()));
+        store.move_to_commits(&moves).unwrap();
+        let commit = |id| {
+            let c = store.comments.iter().find(|c| c.id == test_id(id));
+            c.unwrap().commit.as_deref()
+        };
+        assert_eq!(commit(1), None);
+        assert_eq!(commit(3), Some("new"));
     }
 
     #[test]
@@ -911,6 +974,7 @@ mod tests {
             by: "user".into(),
         });
         c.replies.push(Reply::new("claude", "done"));
+        c.base = Some("abc".into());
         let json = serde_json::to_value(&c).unwrap();
         let defs = &schema["$defs"];
         assert_eq!(keys(&json), keys(&defs["comment"]["properties"]));
@@ -1537,19 +1601,22 @@ mod tests {
             v.sort();
             v
         };
-        let a = anchor(&cs, false, &d, "f", None);
+        let a = anchor(&cs, false, &d, "f", Scope::Working);
         assert_eq!(a.outdated, 1);
         assert_eq!(at(a), vec![(2, 1), (3, 0), (4, 2)]);
-        assert_eq!(at(anchor(&cs, false, &d, "f", Some("s"))), vec![(5, 4)]);
-        assert_eq!(anchor(&cs, false, &d, "other", None).total(), 0);
+        assert_eq!(
+            at(anchor(&cs, false, &d, "f", Scope::Commit("s"))),
+            vec![(5, 4)]
+        );
+        assert_eq!(anchor(&cs, false, &d, "other", Scope::Working).total(), 0);
         // Closed comments are only placed when asked for.
         let mut cs = cs;
         cs[0].closed = Some(Closed::now("user"));
         cs[3].closed = Some(Closed::now("user"));
-        let a = anchor(&cs, false, &d, "f", None);
+        let a = anchor(&cs, false, &d, "f", Scope::Working);
         assert_eq!(a.outdated, 0);
         assert_eq!(at(a), vec![(2, 1), (4, 2)]);
-        let a = anchor(&cs, true, &d, "f", None);
+        let a = anchor(&cs, true, &d, "f", Scope::Working);
         assert_eq!(a.outdated, 1);
         assert_eq!(at(a), vec![(2, 1), (3, 0), (4, 2)]);
     }
@@ -1564,7 +1631,7 @@ mod tests {
             comment(1, Side::New, 4, "}", None),
             comment(2, Side::New, 3, "}", None),
         ];
-        let a = anchor(&cs, false, &d, "f", None);
+        let a = anchor(&cs, false, &d, "f", Scope::Working);
         assert_eq!(a.by_line[&3].comment, 1);
         assert_eq!(a.by_line[&1].comment, 0);
     }
@@ -1582,7 +1649,7 @@ mod tests {
         drifted.start = Some(pos(3, "x"));
         let mut lost = comment(2, Side::New, 4, "c", None);
         lost.start = Some(pos(1, "gone"));
-        let a = anchor(&[drifted, lost], false, &d, "f", None);
+        let a = anchor(&[drifted, lost], false, &d, "f", Scope::Working);
         assert_eq!(
             a.by_line[&3],
             Anchor {

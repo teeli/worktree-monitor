@@ -1,6 +1,7 @@
 //! Thin wrappers around the `git` CLI plus pure parsers for its machine-readable output.
 
 use anyhow::{Context, Result, bail};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -450,6 +451,31 @@ pub fn commit_files(wt: &Path, commit: &Commit) -> Result<Vec<FileChange>> {
     Ok(parse_name_status(&out))
 }
 
+/// Everything the worktree changes since it forked from `base`, committed or not, and the merge
+/// base it is compared with.
+pub fn branch_files(wt: &Path, base: &str) -> Result<(String, Vec<FileChange>)> {
+    let out = run(wt, &["merge-base", base, "HEAD"], &[0, 1])?;
+    let merge_base = String::from_utf8_lossy(&out).trim().to_string();
+    if merge_base.is_empty() {
+        bail!("no common history with {base}");
+    }
+    let args = [
+        "diff",
+        "--no-ext-diff",
+        "-M",
+        "--name-status",
+        "-z",
+        &merge_base,
+    ];
+    // The diff leaves out untracked files and doesn't tell conflicted ones apart.
+    let mut files = status(wt)?;
+    files.retain(|f| matches!(f.status, FileStatus::Untracked | FileStatus::Conflicted));
+    files.extend(parse_name_status(&run_ok(wt, &args)?));
+    let mut seen = HashSet::new();
+    files.retain(|f| seen.insert(f.path.clone()));
+    Ok((merge_base, files))
+}
+
 pub fn parse_name_status(out: &[u8]) -> Vec<FileChange> {
     let mut fields = out
         .split(|&b| b == 0)
@@ -505,8 +531,9 @@ fn cap(mut out: Vec<u8>) -> String {
     s
 }
 
-/// Diff of uncommitted changes (staged + unstaged) for one file against HEAD.
-pub fn working_diff(wt: &Path, file: &FileChange) -> Result<String> {
+/// Diff of one file from `rev` to the working tree; `HEAD` gives its uncommitted changes
+/// (staged + unstaged).
+pub fn working_diff(wt: &Path, rev: &str, file: &FileChange) -> Result<String> {
     if file.status == FileStatus::Untracked {
         let out = run(
             wt,
@@ -527,7 +554,7 @@ pub fn working_diff(wt: &Path, file: &FileChange) -> Result<String> {
         args.extend(pathspec(file));
         run_ok(wt, &args)
     };
-    match diff("HEAD") {
+    match diff(rev) {
         Ok(out) => Ok(cap(out)),
         Err(_) if !has_head(wt) => Ok(cap(diff(EMPTY_TREE)?)),
         Err(e) => Err(e),
@@ -698,6 +725,84 @@ mod tests {
     }
 
     #[test]
+    fn lists_all_changes_since_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        std::fs::create_dir(&main).unwrap();
+        sh(&main, &["init", "-q", "-b", "main"]);
+        let write = |dir: &Path, f: &str, s: &str| std::fs::write(dir.join(f), s).unwrap();
+        for f in ["both", "committed", "conflict", "edited", "main-only"] {
+            write(&main, f, &format!("{f}\n"));
+        }
+        write(&main, "old", "rename me\nplease\nlots of content\n");
+        sh(&main, &["add", "."]);
+        sh(&main, &["commit", "-q", "-m", "first"]);
+        let fork = resolve_base(&main).unwrap().sha;
+        let wt = tmp.path().join("wt");
+        let wt_arg = wt.to_str().unwrap();
+        sh(&main, &["worktree", "add", "-q", "-b", "feat", wt_arg]);
+        write(&main, "main-only", "moved on\n");
+        write(&main, "conflict", "main\n");
+        sh(&main, &["commit", "-q", "-am", "main moves on"]);
+
+        write(&wt, "both", "both\none\n");
+        write(&wt, "committed", "changed\n");
+        sh(&wt, &["mv", "old", "new"]);
+        sh(&wt, &["commit", "-q", "-am", "feat"]);
+        write(&wt, "both", "both\none\ntwo\n");
+        write(&wt, "edited", "changed\n");
+        write(&wt, "untracked", "hello\n");
+
+        let list = || {
+            let (merge_base, mut files) = branch_files(&wt, "main").unwrap();
+            assert_eq!(merge_base, fork);
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+            files
+        };
+        let files = list();
+        let got: Vec<(&str, char)> = files
+            .iter()
+            .map(|f| (f.path.as_str(), f.status.letter()))
+            .collect();
+        let expected = [
+            ("both", 'M'),
+            ("committed", 'M'),
+            ("edited", 'M'),
+            ("new", 'R'),
+            ("untracked", '?'),
+        ];
+        assert_eq!(got, expected);
+        // Committed and uncommitted changes in one diff.
+        let diff = working_diff(&wt, &fork, &files[0]).unwrap();
+        assert!(diff.contains("+one\n+two"), "{diff}");
+        assert!(
+            working_diff(&wt, &fork, &files[4])
+                .unwrap()
+                .contains("+hello")
+        );
+
+        // Conflicted files are listed once.
+        write(&wt, "conflict", "feat\n");
+        sh(&wt, &["add", "conflict"]);
+        sh(&wt, &["commit", "-q", "-m", "conflicting", "conflict"]);
+        sh(&main, &["checkout", "-q", "-b", "other", &fork]);
+        write(&main, "conflict", "other\n");
+        sh(&main, &["commit", "-q", "-am", "other"]);
+        let merge = command(&wt)
+            .args(["-c", "user.name=T", "-c", "user.email=t@t"])
+            .args(["merge", "-q", "other"])
+            .output()
+            .unwrap();
+        assert!(!merge.status.success());
+        let files = list();
+        let conflict: Vec<_> = files.iter().filter(|f| f.path == "conflict").collect();
+        assert_eq!(conflict.len(), 1);
+        assert_eq!(conflict[0].status, FileStatus::Conflicted);
+
+        assert!(branch_files(&wt, "no-such-branch").is_err());
+    }
+
+    #[test]
     fn picks_base_for_branch() {
         assert_eq!(base_for(Some("feat"), "main"), Some("main"));
         assert_eq!(base_for(Some("main"), "main"), None);
@@ -724,7 +829,11 @@ mod tests {
         assert!(log(&main, 0, 10, None).unwrap().is_empty());
         let st = status(&main).unwrap();
         assert_eq!(st[0].status, FileStatus::Added);
-        assert!(working_diff(&main, &st[0]).unwrap().contains("+one"));
+        assert!(
+            working_diff(&main, "HEAD", &st[0])
+                .unwrap()
+                .contains("+one")
+        );
 
         std::fs::write(main.join("gone.txt"), "x\n").unwrap();
         std::fs::write(main.join("old.txt"), "rename me\nplease\nlots of content\n").unwrap();
@@ -759,11 +868,15 @@ mod tests {
                 ("renamed.txt", FileStatus::Renamed),
             ]
         );
-        let d = working_diff(&main, &st[0]).unwrap();
+        let d = working_diff(&main, "HEAD", &st[0]).unwrap();
         assert!(d.contains("-two") && d.contains("+TWO"));
-        assert!(working_diff(&main, &st[2]).unwrap().contains("+hello"));
         assert!(
-            working_diff(&main, &st[3])
+            working_diff(&main, "HEAD", &st[2])
+                .unwrap()
+                .contains("+hello")
+        );
+        assert!(
+            working_diff(&main, "HEAD", &st[3])
                 .unwrap()
                 .contains("rename from old.txt")
         );

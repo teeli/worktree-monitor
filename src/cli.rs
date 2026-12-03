@@ -2,7 +2,7 @@
 //! the TUI, e.g. by an AI agent that handled them, and cleaning up comment files of removed
 //! worktrees.
 
-use crate::comments::{self, Closed, Comment, Entry, Gone, Id, Reply, Store};
+use crate::comments::{self, Closed, Comment, Entry, Gone, Id, Reply, Scope, Store};
 use crate::git;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
@@ -188,8 +188,10 @@ fn list(store: &Store, all: bool, json: bool, out: &mut impl Write) -> Result<()
             Some(s) if s.line != c.line => head += &format!("{}-{}", s.line, c.line),
             _ => head += &c.line.to_string(),
         }
-        if let Some(sha) = &c.commit {
-            head += &format!(" @ {}", sha.get(..7).unwrap_or(sha));
+        match c.scope() {
+            Scope::Working => {}
+            Scope::Branch => head += " · all changes",
+            Scope::Commit(sha) => head += &format!(" @ {}", sha.get(..7).unwrap_or(sha)),
         }
         if let Some(closed) = &c.closed {
             head += &format!(" · closed by {}", closed.by);
@@ -298,6 +300,7 @@ mod tests {
             line_text: "x".into(),
             start: None,
             commit: commit.map(String::from),
+            base: None,
             head: None,
             body: format!("fix {id}\nplease"),
             created: 0,

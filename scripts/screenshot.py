@@ -138,6 +138,11 @@ def build_demo(base: Path) -> Path:
     git(rl, "commit", "-q", "-m", "Add rate limiter stub", env=env)
     write(rl / "src/main.rs", "mod config;\nmod limiter;\nmod routes;\nmod server;\n\nfn main() {}\n")
 
+    # The main worktree is on a feature branch, so it has a base branch to compare with.
+    git(repo, "switch", "-q", "-c", "feature/token-auth", env=env)
+    write(repo / "README.md", "# acme-api\n\nRequests need a bearer token.\n")
+    commit("Document token auth", 1)
+
     # Uncommitted work in the main worktree.
     write(repo / "src/server.rs", SERVER_V2)
     write(repo / "src/auth/token.rs", "pub struct TokenStore {\n    ttl: u64,\n}\n")

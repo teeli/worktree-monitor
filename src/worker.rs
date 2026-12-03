@@ -33,10 +33,15 @@ pub enum Job {
         id: u64,
         commit: Commit,
     },
+    /// Lists everything a worktree changes compared to `base`.
+    BranchFiles {
+        wt: PathBuf,
+        base: String,
+    },
     Diff {
         wt: PathBuf,
         id: u64,
-        commit: Option<Commit>,
+        source: DiffSource,
         file: FileChange,
     },
     /// Finds the commits working tree comments on now unchanged files were committed in.
@@ -48,6 +53,16 @@ pub enum Job {
     },
 }
 
+/// What a file's diff shows.
+#[derive(Debug, Clone)]
+pub enum DiffSource {
+    /// Uncommitted changes.
+    Working,
+    /// Changes from this commit to the working tree.
+    Since(String),
+    Commit(Commit),
+}
+
 pub type ConflictKey = (String, String);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -56,7 +71,7 @@ enum JobKey {
     Status(PathBuf),
     Log(PathBuf, usize),
     Conflicts(PathBuf),
-    CommitFiles,
+    Files(PathBuf),
     Diff,
     ResolveComments(PathBuf),
 }
@@ -68,8 +83,8 @@ impl Job {
             Job::Status { wt } => JobKey::Status(wt.clone()),
             Job::Log { wt, skip, .. } => JobKey::Log(wt.clone(), *skip),
             Job::Conflicts { wt, .. } => JobKey::Conflicts(wt.clone()),
-            // Only the latest file list / diff request matters.
-            Job::CommitFiles { .. } => JobKey::CommitFiles,
+            // Only the latest file list (per worktree) / diff request matters.
+            Job::CommitFiles { wt, .. } | Job::BranchFiles { wt, .. } => JobKey::Files(wt.clone()),
             Job::Diff { .. } => JobKey::Diff,
             Job::ResolveComments { wt, .. } => JobKey::ResolveComments(wt.clone()),
         }
@@ -100,6 +115,11 @@ pub enum GitResult {
         wt: PathBuf,
         id: u64,
         res: Result<Vec<FileChange>>,
+    },
+    BranchFiles {
+        wt: PathBuf,
+        /// The merge base compared with, and the changed files.
+        res: Result<(String, Vec<FileChange>)>,
     },
     Diff {
         wt: PathBuf,
@@ -188,15 +208,20 @@ fn execute(repo_dir: &std::path::Path, job: Job) -> GitResult {
             let res = git::commit_files(&wt, &commit);
             GitResult::CommitFiles { wt, id, res }
         }
+        Job::BranchFiles { wt, base } => {
+            let res = git::branch_files(&wt, &base);
+            GitResult::BranchFiles { wt, res }
+        }
         Job::Diff {
             wt,
             id,
-            commit,
+            source,
             file,
         } => {
-            let res = match &commit {
-                Some(c) => git::commit_diff(&wt, c, &file),
-                None => git::working_diff(&wt, &file),
+            let res = match &source {
+                DiffSource::Working => git::working_diff(&wt, "HEAD", &file),
+                DiffSource::Since(rev) => git::working_diff(&wt, rev, &file),
+                DiffSource::Commit(c) => git::commit_diff(&wt, c, &file),
             };
             GitResult::Diff { wt, id, res }
         }

@@ -12,13 +12,16 @@ commit history, side by side and updating in near-realtime.
 - **Changed files as a tree:** modified, added, deleted, renamed, untracked and conflicted. Directories are collapsible.
 - **Diff view** with old/new line numbers, hunk navigation that continues into adjacent files, line selection, and optional soft wrap (`w`).
 - **Commit list.** Select a commit to browse its files and diffs. Select *Working tree* to go back.
+- **Full diff against the base branch** (`b`, or *All changes* in the commit list): everything the worktree changes
+  since it forked from the default branch, including uncommitted and untracked files. Not available on the default
+  branch itself or with a detached HEAD.
 - **Line comments.** Press `c` on a selected diff line (or a range selected with `Shift-↓`/`Shift-↑`) to write a
-  note right below it. Comments are tied to the file, lines and viewed commit, follow their lines when the file
-  changes, and are marked by a bar in the gutter. They are stored as JSON per worktree in `$XDG_STATE_HOME/wtm`
+  note right below it. Comments are tied to the file, lines and view (working tree, commit or all changes),
+  follow their lines when the file changes, and are marked by a bar in the gutter. They are stored as JSON per worktree in `$XDG_STATE_HOME/wtm`
   (default `~/.local/state/wtm`); the format is described by [`schema/comments.schema.json`](schema/comments.schema.json),
   a copy of which is written next to the files and linked from their `$schema`. Files of removed worktrees are
   deleted on startup, unless one of the repository's worktrees is missing (e.g. on an unmounted volume).
-- **Comments pane** (`C`) on the right lists every comment of the worktree, working tree and commits alike.
+- **Comments pane** (`C`) on the right lists every comment of the worktree, whichever view it was written in.
   `Ctrl-n` / `Ctrl-p` (or a click on an entry) jump to a comment, switching to its commit, file and line.
   Once the lines of a working tree comment are committed, the comment moves to that commit; if they can't be found
   in any commit since (e.g. the changes were discarded), it is marked *stale*. Comments on unchanged lines can't be
@@ -120,7 +123,8 @@ Press `?` in the app for the full list.
 | | `y` / `Y` | Copy relative / absolute path (`:line` if a line is selected) |
 | Worktrees & history | `1`…`9`, `,` / `.` (also `[` `]`, `gT` `gt`) | Switch worktree |
 | | `n` / `p` | Next / previous file (or collapsed directory) |
-| | `N` / `P` | Next (older) / previous (newer) commit |
+| | `N` / `P` | Next (older) / previous (newer) commit, working tree or all changes |
+| | `b` | Toggle all changes vs base branch / working tree |
 | Diff | `j` `k` (also `}` `{`) | Next / previous hunk, continuing into adjacent files |
 | | `↓` `↑` | Move the line selection |
 | | `Shift-↓` `Shift-↑` | Extend the line selection to a range |

@@ -35,6 +35,7 @@ pub enum Action {
     PrevFile,
     NextCommit,
     PrevCommit,
+    ToggleBranch,
     CopyRelative,
     CopyAbsolute,
     Refresh,
@@ -171,7 +172,14 @@ pub const BINDINGS: &[Binding] = &[
         &["P"],
         A::PrevCommit,
         "P",
-        "Show previous (newer) commit / working tree",
+        "Show previous (newer) commit / working tree / all changes",
+    ),
+    b(
+        Worktrees,
+        &["b"],
+        A::ToggleBranch,
+        "b",
+        "Toggle all changes vs base branch / working tree",
     ),
     b(
         Diff,
@@ -390,6 +398,7 @@ mod tests {
         assert!(matches!(lookup("C-p"), Lookup::Action(Action::PrevComment)));
         assert!(matches!(lookup("x"), Lookup::Action(Action::CloseComment)));
         assert!(matches!(lookup("X"), Lookup::Action(Action::ToggleClosed)));
+        assert!(matches!(lookup("b"), Lookup::Action(Action::ToggleBranch)));
         assert!(matches!(lookup("Tab"), Lookup::None));
         assert!(matches!(lookup("E"), Lookup::None));
         assert!(matches!(lookup("3"), Lookup::Action(Action::Worktree(2))));

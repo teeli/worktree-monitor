@@ -48,7 +48,8 @@ Comments follow their text, not their line numbers, which drift with edits, reba
 1. Search the current files of the branch for `line_text` (and `start.text` for a range), starting with `file`.
 2. Only if that fails, look at the revision the comment was written against: for `side: new`, `commit` (or the
    working tree when `commit` is null); for `side: old` (a deleted line; `start.side` can differ), the old side
-   of that diff: `<commit>^`, or `head` when `commit` is null. These commits may be gone after a rebase.
+   of that diff: `<commit>^`, or when `commit` is null, `base` if set (the comment was written on the full diff
+   against the base branch), else `head`. These commits may be gone after a rebase.
 3. Still not found: report the comment as not locatable, with its text, rather than guessing a line.
 
 ## 4. Report or address
