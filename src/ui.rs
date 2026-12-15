@@ -407,7 +407,11 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
         max = first;
         off = off.min(max);
     }
-    if let Some(sel) = input.map(|i| i.at).or(st.diff_sel) {
+    // A wheel scroll away from the selection keeps its offset until the selection moves.
+    let fit = input
+        .map(|i| i.at)
+        .or(st.diff_sel.filter(|_| st.diff_follow));
+    if let Some(sel) = fit {
         // Scroll so the whole selected (or edited) line, with its comment, fits if it can.
         off = off.min(sel);
         let mut total: usize = (off..=sel).map(|i| rows(st, i)).sum();
@@ -811,7 +815,10 @@ fn diff_skip(
     width: usize,
     h: usize,
 ) -> usize {
-    let Some(line) = input.map(|i| i.at).or(st.diff_sel) else {
+    let Some(line) = input
+        .map(|i| i.at)
+        .or(st.diff_sel.filter(|_| st.diff_follow))
+    else {
         return 0;
     };
     let Some(note) = note_at(st, input, line).filter(|_| st.diff_offset == line) else {
