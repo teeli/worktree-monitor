@@ -118,6 +118,9 @@ pub struct WtState {
     pub diff_offset: usize,
     pub diff_hscroll: usize,
     pub diff_sel: Option<usize>,
+    /// Scroll the diff so the selection fits on the next render; off once the wheel scrolls
+    /// away from it, so the highlighted line doesn't hold the view.
+    pub diff_follow: bool,
     /// Other end of a Shift-extended line selection.
     pub diff_anchor: Option<usize>,
 
@@ -178,6 +181,7 @@ impl WtState {
             diff_offset: 0,
             diff_hscroll: 0,
             diff_sel: None,
+            diff_follow: true,
             diff_anchor: None,
             comments,
             anchors: Anchors::default(),
@@ -274,6 +278,7 @@ impl WtState {
         self.diff_offset = 0;
         self.diff_hscroll = 0;
         self.diff_sel = None;
+        self.diff_follow = true;
         self.diff_anchor = None;
         self.anchors = Anchors::default();
     }
@@ -488,6 +493,7 @@ impl WtState {
             return Some("Comment is outdated: its line changed");
         };
         self.diff_sel = Some(end);
+        self.diff_follow = true;
         self.diff_anchor = None;
         self.diff_offset = end.saturating_sub(height / 3);
         None
@@ -1500,6 +1506,7 @@ impl App {
         if let Some(s) = st.diff_sel {
             ensure_visible(&mut st.diff_offset, s, height);
         }
+        st.diff_follow = true;
         st.follow_selection();
     }
 
@@ -1670,6 +1677,7 @@ impl App {
             return;
         };
         st.diff_anchor = None;
+        st.diff_follow = true;
         let cur = st.diff_sel.unwrap_or(st.diff_offset);
         let hunks: Vec<usize> = st.diff.hunk_starts().collect();
         let target = if forward {
@@ -2104,6 +2112,7 @@ impl App {
                         let line = crate::ui::line_at_row(st, self.wrap, rel, self.hit.diff);
                         if line < st.diff.lines.len() {
                             st.diff_sel = Some(line);
+                            st.diff_follow = true;
                             st.diff_anchor = None;
                             st.follow_selection();
                         }
@@ -2151,6 +2160,7 @@ impl App {
                     }
                     // Rendering clamps the offset, as only it knows how many rows comments take.
                     Pane::Diff => {
+                        st.diff_follow = false;
                         st.diff_offset = offset(st.diff_offset, delta, st.diff.lines.len())
                     }
                     Pane::Commits => {
@@ -2390,6 +2400,61 @@ mod tests {
         ] {
             assert_eq!(c(refs), GitPath::Refs, "{refs}");
         }
+    }
+
+    #[test]
+    fn wheel_scrolls_past_selection() {
+        use crate::git::FileStatus;
+        use crate::theme::ThemeName;
+        use ratatui::crossterm::event::KeyModifiers;
+        use ratatui::{Terminal, backend::TestBackend};
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        let repo = git::discover(dir.path()).unwrap();
+        let (jobs, _jobs_rx) = std::sync::mpsc::channel();
+        let (events, _events_rx) = std::sync::mpsc::channel();
+        let mut app = App::new(repo, Theme::new(ThemeName::Dracula), jobs, events).unwrap();
+        let st = &mut app.wts[app.active];
+        st.file = Some(FileChange {
+            path: "a.txt".into(),
+            old_path: None,
+            status: FileStatus::Modified,
+        });
+        let body: String = (0..200).map(|i| format!("+line {i}\n")).collect();
+        st.diff = diff::parse(&format!("@@ -0,0 +1,200 @@\n{body}"));
+        st.diff_sel = Some(1);
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let area = app.hit.diff;
+        let wheel = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: area.x + 1,
+            row: area.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        for _ in 0..5 {
+            app.on_mouse(wheel);
+            term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        }
+        let st = &app.wts[app.active];
+        assert_eq!(st.diff_offset, 5 * WHEEL_LINES);
+        assert_eq!(st.diff_sel, Some(1));
+        // Moving the selection brings it back into view.
+        app.act(Action::Down);
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let st = &app.wts[app.active];
+        assert_eq!(st.diff_sel, Some(2));
+        assert!(st.diff_offset <= 2);
     }
 
     #[test]
