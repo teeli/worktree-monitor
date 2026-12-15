@@ -949,6 +949,9 @@ impl App {
                         st.log_exhausted = commits.len() < count;
                         if skip == 0 {
                             st.commits = commits;
+                            // Comments are looked for by whether their commit is in the log,
+                            // so a reload after a rewrite (or a reset back) decides anew.
+                            self.resolve_comments(i);
                         } else if skip == st.commits.len() {
                             st.commits.extend(commits);
                         }

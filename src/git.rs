@@ -618,7 +618,7 @@ pub fn in_history(wt: &Path, commit: &str) -> Result<Option<bool>> {
     }
 }
 
-/// Most recent entries of the checked-out branch's reflog that `in_branch_reflog` looks at.
+/// Most recent entries of the checked-out branch's reflog that `in_branch_reflog` reads.
 const MAX_REFLOG: usize = 200;
 
 /// Whether `commit` was on the checked-out branch at some point: reachable from one of the
@@ -631,13 +631,13 @@ pub fn in_branch_reflog(wt: &Path, commit: &str) -> Result<bool> {
     if branch.is_empty() {
         return Ok(false);
     }
-    let out = run_ok(wt, &["log", "-g", "--format=%H", &branch])?;
+    let max = MAX_REFLOG.to_string();
+    let out = run_ok(wt, &["log", "-g", "-n", &max, "--format=%H", &branch])?;
     let out = String::from_utf8_lossy(&out);
     let mut seen = std::collections::HashSet::new();
     let entries: Vec<String> = out
         .split_whitespace()
         .filter(|sha| seen.insert(*sha))
-        .take(MAX_REFLOG)
         .map(|sha| format!("^{sha}"))
         .collect();
     if entries.is_empty() {
