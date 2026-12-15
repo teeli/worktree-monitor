@@ -133,7 +133,9 @@ pub enum GitResult {
     ResolveComments {
         wt: PathBuf,
         head: String,
-        res: Vec<(comments::Id, Resolved)>,
+        /// Per comment: the commit it was on when sent (`None` for the working tree), and
+        /// where its lines are now.
+        res: Vec<(comments::Id, Option<String>, Resolved)>,
     },
 }
 
@@ -237,7 +239,7 @@ fn execute(repo_dir: &std::path::Path, job: Job) -> GitResult {
             base,
             comments,
         } => {
-            let res = resolve_comments(&wt, base.as_deref(), &comments);
+            let res = resolve_comments(&wt, &head, base.as_deref(), &comments);
             GitResult::ResolveComments { wt, head, res }
         }
     }
@@ -248,18 +250,19 @@ type Histories = HashMap<(String, Option<String>, String), Option<Vec<(String, D
 
 fn resolve_comments(
     wt: &Path,
+    head: &str,
     base: Option<&str>,
     comments: &[Comment],
-) -> Vec<(comments::Id, Resolved)> {
+) -> Vec<(comments::Id, Option<String>, Resolved)> {
     let mut histories = Histories::new();
     comments
         .iter()
         .map(|c| {
             let res = match &c.commit {
                 None => resolve_committed(wt, c, &mut histories),
-                Some(old) => resolve_rewritten(wt, base, c, old, &mut histories),
+                Some(old) => resolve_rewritten(wt, head, base, c, old, &mut histories),
             };
-            (c.id, res)
+            (c.id, c.commit.clone(), res)
         })
         .collect()
 }
@@ -279,15 +282,25 @@ fn resolve_committed(wt: &Path, c: &Comment, histories: &mut Histories) -> Resol
 }
 
 /// The commit that `old`, no longer in history, became when the branch was rewritten.
+/// Only a rewrite of the checked-out branch is followed: a commit missing from history after
+/// switching branches, or ahead of a HEAD moved back (a reset, bisect or checkout), stays put.
 fn resolve_rewritten(
     wt: &Path,
+    head: &str,
     base: Option<&str>,
     c: &Comment,
     old: &str,
     histories: &mut Histories,
 ) -> Resolved {
+    // Without a base, the search would reach into the commits the branch was rebased onto.
+    let Some(base) = base else {
+        return Resolved::Unknown;
+    };
     // Still in history, gone, or unreadable: nothing to do.
     if !matches!(git::in_history(wt, old), Ok(Some(false))) {
+        return Resolved::Unknown;
+    }
+    if !matches!(git::in_branch_reflog(wt, old), Ok(true)) {
         return Resolved::Unknown;
     }
     let (Ok(Some(since)), Ok(patch)) =
@@ -295,8 +308,12 @@ fn resolve_rewritten(
     else {
         return Resolved::Unknown;
     };
+    // `old` is ahead of HEAD, which was moved back: nothing was rewritten.
+    if since == head {
+        return Resolved::Unknown;
+    }
     let old_diff = diff::parse(&patch);
-    match history(histories, wt, &since, base, &c.file) {
+    match history(histories, wt, &since, Some(base), &c.file) {
         None => Resolved::Unknown,
         Some(h) => match comments::resolve_rewritten(c, &old_diff, h) {
             Some(sha) => Resolved::Commit(sha.to_string()),
@@ -389,12 +406,14 @@ mod tests {
         let changed = on_commit("a", 2, "TWO", &one);
         let context = on_commit("a", 3, "3", &two); // unchanged line: found by its patch
         let kept = on_commit("a", 2, "TWO", &two);
-        let res = |cs: &[Comment]| -> Vec<Resolved> {
-            resolve_comments(wt, Some("main"), cs)
+        let res_base = |base: Option<&str>, cs: &[Comment]| -> Vec<Resolved> {
+            let head = sh(wt, &["rev-parse", "HEAD"]);
+            resolve_comments(wt, &head, base, cs)
                 .into_iter()
-                .map(|(_, r)| r)
+                .map(|(_, _, r)| r)
                 .collect()
         };
+        let res = |cs: &[Comment]| res_base(Some("main"), cs);
         // Still in history.
         assert_eq!(res(std::slice::from_ref(&kept)), vec![Resolved::Unknown]);
 
@@ -421,6 +440,62 @@ mod tests {
         // A commit that no longer exists can't be followed.
         let gone = on_commit("a", 3, "TWO", &"0".repeat(40));
         assert_eq!(res(&[gone]), vec![Resolved::Unknown]);
+    }
+
+    #[test]
+    fn ignores_history_changes_that_are_not_rewrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        let write = |f: &str, s: &str| std::fs::write(wt.join(f), s).unwrap();
+        let commit = |msg: &str| {
+            sh(wt, &["commit", "-qam", msg]);
+            sh(wt, &["rev-parse", "HEAD"])
+        };
+        sh(wt, &["init", "-q", "-b", "main"]);
+        write("a", "1\n2\n3\n");
+        sh(wt, &["add", "."]);
+        commit("base");
+        sh(wt, &["checkout", "-qb", "feat"]);
+        write("a", "1\nTWO\n3\n");
+        let one = commit("one");
+        write("a", "1\nTWO\n3\nfour\n");
+        let two = commit("two");
+        // Another branch with the same commented line and patch.
+        sh(wt, &["checkout", "-qb", "other", "main"]);
+        write("a", "1\nTWO\n3\n");
+        commit("other");
+        let c1 = on_commit("a", 2, "TWO", &one);
+        let c2 = on_commit("a", 4, "four", &two);
+        let res = |base: Option<&str>, cs: &[Comment]| -> Vec<Resolved> {
+            let head = sh(wt, &["rev-parse", "HEAD"]);
+            resolve_comments(wt, &head, base, cs)
+                .into_iter()
+                .map(|(_, _, r)| r)
+                .collect()
+        };
+        let unknown = vec![Resolved::Unknown; 2];
+        let both = [c1.clone(), c2.clone()];
+        // Switched to another branch: feat's commits weren't rewritten.
+        assert_eq!(res(Some("main"), &both), unknown);
+        // A detached HEAD behind the commits (a bisect or checkout).
+        sh(wt, &["checkout", "-q", "--detach", &one]);
+        assert_eq!(
+            res(Some("main"), std::slice::from_ref(&c2)),
+            vec![Resolved::Unknown]
+        );
+        // The branch moved back: its old commits are in its reflog, but ahead of HEAD.
+        sh(wt, &["checkout", "-q", "feat"]);
+        sh(wt, &["reset", "-q", "--hard", "HEAD~2"]);
+        assert_eq!(res(Some("main"), &both), unknown);
+        // A real rewrite, but no base to bound the search.
+        sh(wt, &["reset", "-q", "--hard", &two]);
+        sh(wt, &["commit", "-q", "--amend", "-m", "two'"]);
+        assert_eq!(
+            res(None, std::slice::from_ref(&c2)),
+            vec![Resolved::Unknown]
+        );
+        let two2 = sh(wt, &["rev-parse", "HEAD"]);
+        assert_eq!(res(Some("main"), &[c2]), vec![Resolved::Commit(two2)]);
     }
 
     #[test]

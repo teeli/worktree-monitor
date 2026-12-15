@@ -1028,19 +1028,18 @@ impl App {
                     return;
                 }
                 let mut moves = Vec::new();
-                for (id, r) in res {
+                for (id, from, r) in res {
                     // A newer search for the same HEAD may have covered it already.
                     if st.resolved.get(&id) == Some(&head) {
                         continue;
                     }
                     st.resolved.insert(id, head.clone());
                     match r {
+                        // Moves from the commit searched from, so a comment changed since
+                        // (e.g. by another wtm) stays where it is now.
                         Resolved::Commit(sha) => {
                             st.stale.remove(&id);
-                            let from = st.comments.comments.iter().find(|c| c.id == id);
-                            if let Some(c) = from {
-                                moves.push((id, c.commit.clone(), sha));
-                            }
+                            moves.push((id, from, sha));
                         }
                         Resolved::Nowhere => {
                             st.stale.insert(id);
@@ -1087,6 +1086,21 @@ impl App {
         let Some(head) = st.info.head.clone().filter(|_| st.loaded) else {
             return;
         };
+        // A comment whose commit is back in history (e.g. HEAD returned to the branch tip)
+        // isn't stale any more; it isn't searched for again to clear it.
+        let back: Vec<Id> = st
+            .comments
+            .comments
+            .iter()
+            .filter(|c| match c.scope() {
+                Scope::Commit(sha) => st.commits.iter().any(|x| x.sha == sha),
+                _ => false,
+            })
+            .map(|c| c.id)
+            .collect();
+        for id in back {
+            st.stale.remove(&id);
+        }
         let comments: Vec<Comment> = st
             .comments
             .comments

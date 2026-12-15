@@ -618,6 +618,37 @@ pub fn in_history(wt: &Path, commit: &str) -> Result<Option<bool>> {
     }
 }
 
+/// Most recent entries of the checked-out branch's reflog that `in_branch_reflog` looks at.
+const MAX_REFLOG: usize = 200;
+
+/// Whether `commit` was on the checked-out branch at some point: reachable from one of the
+/// (recent) entries of its reflog, as after a rebase, amend or reset of the branch. False on a
+/// detached HEAD (a bisect, a checkout of a commit, a rebase in progress) and for commits of
+/// other branches.
+pub fn in_branch_reflog(wt: &Path, commit: &str) -> Result<bool> {
+    let out = run(wt, &["symbolic-ref", "-q", "HEAD"], &[0, 1])?;
+    let branch = String::from_utf8_lossy(&out).trim().to_string();
+    if branch.is_empty() {
+        return Ok(false);
+    }
+    let out = run_ok(wt, &["log", "-g", "--format=%H", &branch])?;
+    let out = String::from_utf8_lossy(&out);
+    let mut seen = std::collections::HashSet::new();
+    let entries: Vec<String> = out
+        .split_whitespace()
+        .filter(|sha| seen.insert(*sha))
+        .take(MAX_REFLOG)
+        .map(|sha| format!("^{sha}"))
+        .collect();
+    if entries.is_empty() {
+        return Ok(false);
+    }
+    // Nothing left of `commit` once the entries' histories are excluded: one contains it.
+    let mut args = vec!["rev-list", "-n1", commit];
+    args.extend(entries.iter().map(String::as_str));
+    Ok(run_ok(wt, &args)?.trim_ascii().is_empty())
+}
+
 /// Best common ancestor of `commit` and HEAD; `None` when they share no history.
 pub fn merge_base(wt: &Path, commit: &str) -> Result<Option<String>> {
     let out = run(wt, &["merge-base", commit, "HEAD"], &[0, 1])?;
