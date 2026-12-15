@@ -118,8 +118,8 @@ pub struct WtState {
     pub diff_offset: usize,
     pub diff_hscroll: usize,
     pub diff_sel: Option<usize>,
-    /// Scroll the diff so the selection fits on the next render; off once the wheel scrolls
-    /// away from it, so the highlighted line doesn't hold the view.
+    /// Scroll the diff so the selection fits on the next render. Any wheel scroll in the diff
+    /// turns it off (the user took over scrolling); moving the selection turns it back on.
     pub diff_follow: bool,
     /// Other end of a Shift-extended line selection.
     pub diff_anchor: Option<usize>,
