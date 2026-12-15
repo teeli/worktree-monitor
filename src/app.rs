@@ -305,10 +305,16 @@ impl WtState {
         })
     }
 
-    /// Whether `c` is a working tree comment whose file is unchanged and whose lines were
-    /// committed nowhere (e.g. the changes were discarded).
+    /// Whether `c`'s lines are gone: a working tree comment whose file is unchanged and whose
+    /// lines were committed nowhere (e.g. the changes were discarded), or a comment whose
+    /// commit was rewritten without its lines (e.g. by a fixup changing them).
     pub fn is_stale(&self, c: &Comment) -> bool {
-        c.scope() == Scope::Working && self.stale.contains(&c.id) && !self.changed(&c.file)
+        self.stale.contains(&c.id)
+            && match c.scope() {
+                Scope::Working => !self.changed(&c.file),
+                Scope::Commit(_) => true,
+                Scope::Branch => false,
+            }
     }
 
     fn changed(&self, file: &str) -> bool {
@@ -943,6 +949,9 @@ impl App {
                         st.log_exhausted = commits.len() < count;
                         if skip == 0 {
                             st.commits = commits;
+                            // Comments are looked for by whether their commit is in the log,
+                            // so a reload after a rewrite (or a reset back) decides anew.
+                            self.resolve_comments(i);
                         } else if skip == st.commits.len() {
                             st.commits.extend(commits);
                         }
@@ -1022,14 +1031,19 @@ impl App {
                     return;
                 }
                 let mut moves = Vec::new();
-                for (id, r) in res {
+                for (id, from, r) in res {
                     // A newer search for the same HEAD may have covered it already.
                     if st.resolved.get(&id) == Some(&head) {
                         continue;
                     }
                     st.resolved.insert(id, head.clone());
                     match r {
-                        Resolved::Commit(sha) => moves.push((id, sha)),
+                        // Moves from the commit searched from, so a comment changed since
+                        // (e.g. by another wtm) stays where it is now.
+                        Resolved::Commit(sha) => {
+                            st.stale.remove(&id);
+                            moves.push((id, from, sha));
+                        }
                         Resolved::Nowhere => {
                             st.stale.insert(id);
                         }
@@ -1053,7 +1067,7 @@ impl App {
                         );
                         // A jump waiting for a moved comment now has to go to its commit.
                         let pending = self.wts[i].pending_jump;
-                        if let Some(id) = pending.filter(|id| moves.iter().any(|(m, _)| m == id))
+                        if let Some(id) = pending.filter(|id| moves.iter().any(|(m, ..)| m == id))
                             && i == self.active
                         {
                             self.jump_to_comment(id);
@@ -1066,18 +1080,39 @@ impl App {
     }
 
     /// Looks for the commits of working tree comments whose file has no uncommitted changes
-    /// any more, once per HEAD. Each request covers every comment still unresolved, as the
-    /// worker only keeps the latest one per worktree.
+    /// any more, and of comments whose commit isn't in the loaded log (maybe rewritten by a
+    /// rebase, squash or fixup), once per HEAD. Each request covers every comment still
+    /// unresolved, as the worker only keeps the latest one per worktree.
     fn resolve_comments(&mut self, i: usize) {
+        let base = self.base_of(i);
         let st = &mut self.wts[i];
         let Some(head) = st.info.head.clone().filter(|_| st.loaded) else {
             return;
         };
+        // A comment whose commit is back in history (e.g. HEAD returned to the branch tip)
+        // isn't stale any more; it isn't searched for again to clear it.
+        let back: Vec<Id> = st
+            .comments
+            .comments
+            .iter()
+            .filter(|c| match c.scope() {
+                Scope::Commit(sha) => st.commits.iter().any(|x| x.sha == sha),
+                _ => false,
+            })
+            .map(|c| c.id)
+            .collect();
+        for id in back {
+            st.stale.remove(&id);
+        }
         let comments: Vec<Comment> = st
             .comments
             .comments
             .iter()
-            .filter(|c| c.scope() == Scope::Working && !st.changed(&c.file))
+            .filter(|c| match c.scope() {
+                Scope::Working => !st.changed(&c.file),
+                Scope::Commit(sha) => !st.commits.iter().any(|x| x.sha == sha),
+                Scope::Branch => false,
+            })
             .filter(|c| st.resolved.get(&c.id) != Some(&head))
             .cloned()
             .collect();
@@ -1090,7 +1125,12 @@ impl App {
         }
         st.resolve_sent = Some(sent);
         let wt = st.info.path.clone();
-        self.send(Job::ResolveComments { wt, head, comments });
+        self.send(Job::ResolveComments {
+            wt,
+            head,
+            base,
+            comments,
+        });
     }
 
     /// Whether a comment input is open for worktree `wt`.
@@ -1802,6 +1842,9 @@ impl App {
                 Scope::Branch => Err(NO_BASE.to_string()),
                 Scope::Commit(sha) => match st.commits.iter().find(|x| x.sha == sha) {
                     Some(commit) => Ok(View::Commit(commit.clone())),
+                    None if st.is_stale(&c) => Err(
+                        "Comment is stale: its commit was rewritten without its lines".to_string(),
+                    ),
                     None => {
                         let short = sha.get(..7).unwrap_or(sha);
                         Err(format!("Commit {short} is not in the loaded history"))

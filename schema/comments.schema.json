@@ -79,7 +79,7 @@
           "$ref": "#/$defs/linePos"
         },
         "commit": {
-          "description": "Commit the line was viewed in; null for the working tree and for the full diff against the base branch (see `base`).",
+          "description": "Commit the line was viewed in; null for the working tree and for the full diff against the base branch (see `base`). Set once a working tree comment's line is committed, and updated when the commit is rewritten (rebase, squash, fixup).",
           "$ref": "#/$defs/sha"
         },
         "base": {
